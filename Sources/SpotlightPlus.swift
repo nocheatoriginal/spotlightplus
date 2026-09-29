@@ -459,6 +459,7 @@ final class CompanionPanel: NSPanel {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let favorites = Favorites()
     let bridge = SpotlightBridge()
+    let finderAddon = FinderAddon()
     var statusItem: NSStatusItem!
     var panel: CompanionPanel!
     var settingsWindow: NSWindow!
@@ -469,7 +470,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = AppArtwork.menuIcon()
         let menu = NSMenu()
-        menu.addItem(withTitle: "Favoriten bearbeiten …", action: #selector(showSettings), keyEquivalent: ",").target = self
+        menu.addItem(withTitle: "Einstellungen …", action: #selector(showSettings), keyEquivalent: ",").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Spotlight Plus beenden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
@@ -504,7 +505,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         bridge.launch = { [weak self] in self?.launch($0) }
         bridge.changed = { [weak self] in self?.updatePanel($0) }
         bridge.start()
+        finderAddon.start()
         if favorites.items.isEmpty || !bridge.permitted { showSettings() }
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        finderAddon.stop()
     }
     func updatePanel(_ window: SpotlightWindow?) {
         guard let window, let primary = NSScreen.screens.first else {
@@ -533,7 +538,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settingsWindow.delegate = self
             settingsWindow.title = "Spotlight Plus"
             settingsWindow.isReleasedWhenClosed = false
-            settingsWindow.contentView = NSHostingView(rootView: SettingsView(favorites: favorites, bridge: bridge))
+            settingsWindow.contentView = NSHostingView(rootView:
+                TabView {
+                    SettingsView(favorites: favorites, bridge: bridge).tabItem { Label("Spotlight", systemImage: "magnifyingglass") }
+                    FinderAddonView(addon: finderAddon).tabItem { Label("Finder", systemImage: "folder") }
+                }.padding(12).frame(width: 628, height: 590)
+            )
             settingsWindow.center()
         }
         NSApp.activate(ignoringOtherApps: true)
