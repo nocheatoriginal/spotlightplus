@@ -83,30 +83,35 @@ struct SpotlightWindow: Equatable {
     let pid: pid_t
     let rect: CGRect // Accessibility uses a top-left origin.
     var alpha: Double = 1
-    // A shown window whose alpha starts dropping is fading out; follow it immediately.
-    var isFadingOut: Bool { alpha < 0.9 }
 }
 
-// ⌘Space shows the bar before Spotlight's window is listed; scans only confirm or retract it.
-struct OpeningGate {
-    static let window: TimeInterval = 0.6
-    private var until: TimeInterval = 0
-    mutating func expect(now: TimeInterval) { until = now + Self.window }
-    mutating func clear() { until = 0 }
-    func isPending(now: TimeInterval) -> Bool { now < until }
+// Spotlight keeps its window and only fades its alpha (measured on macOS 26/27: 0 → 1 in 1–3
+// frames, 1 → 0 within ~80 ms, 60 Hz). The bar copies that alpha; hysteresis ignores the
+// tiny residual alpha Spotlight leaves after closing.
+struct FadeFollower {
+    static let showThreshold = 0.05
+    static let hideThreshold = 0.02
+    private(set) var shown = false
+    mutating func update(alpha: Double?) -> Double? {
+        guard let alpha else { shown = false; return nil }
+        shown = alpha >= (shown ? Self.hideThreshold : Self.showThreshold)
+        return shown ? min(1, alpha) : nil
+    }
 }
 
 enum SpotlightHost: String, CaseIterable {
     case classic = "com.apple.Spotlight"
     case siriAI = "com.apple.campo"
 
-    func window(in entries: [[String: Any]], pid: pid_t, preferredID: CGWindowID? = nil) -> SpotlightWindow? {
-        var first: SpotlightWindow?
+    // Includes fully transparent windows when minimumAlpha is 0, so a closed panel stays tracked.
+    // The most opaque candidate wins; the current window wins ties.
+    func window(in entries: [[String: Any]], pid: pid_t, preferredID: CGWindowID? = nil, minimumAlpha: Double = 0.01) -> SpotlightWindow? {
+        var best: SpotlightWindow?
         for info in entries {
             guard (info[kCGWindowIsOnscreen as String] as? Bool) == true,
                   (info[kCGWindowOwnerPID as String] as? pid_t) == pid,
                   let id = info[kCGWindowNumber as String] as? CGWindowID,
-                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) >= minimumAlpha,
                   let bounds = info[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
                   rect.width > 250, rect.height > 35 else { continue }
@@ -115,10 +120,10 @@ enum SpotlightHost: String, CaseIterable {
                 continue
             }
             let window = SpotlightWindow(id: id, pid: pid, rect: rect, alpha: info[kCGWindowAlpha as String] as? Double ?? 1)
-            if id == preferredID { return window }
-            if first == nil { first = window }
+            if let current = best, window.alpha < current.alpha || (window.alpha == current.alpha && current.id == preferredID) { continue }
+            best = window
         }
-        return first
+        return best
     }
 }
 
@@ -142,7 +147,6 @@ final class SpotlightBridge: ObservableObject {
     @Published var status = "Freigabe wird geprüft …"
     @Published var placementNote = ""
     var changed: ((SpotlightWindow?) -> Void)?
-    var anticipated: (() -> Void)?
     var launch: ((Int) -> Void)?
     var favoriteCount: () -> Int = { 0 }
     private var tap: CFMachPort?
@@ -151,19 +155,16 @@ final class SpotlightBridge: ObservableObject {
     private var swallowed = Set<Int64>()
     static let syntheticTag: Int64 = 0x53504C5553
 
-    private let scanner = DispatchQueue(label: "de.nils.spotlightplus.windows", qos: .userInitiated)
-    private var scanning = false
-    private var generation = 0
     private var current: SpotlightWindow?
+    private var trackedID: CGWindowID?
     private var dismissal = DismissalGate()
-    private var opening = OpeningGate()
-    private var anticipating = false
+    private var follower = FadeFollower()
+    private var fastUntil: TimeInterval = 0
+    private var fastMode = false
     private var spotlightHost: (kind: SpotlightHost, pid: pid_t)?
     private var lastPermissionCheck = Date.distantPast
-    private var lastScan = Date.distantPast
     private var observer: AXObserver?
     private var observedPID: pid_t?
-    private var burstToken = 0
     private var workspaceTokens: [NSObjectProtocol] = []
 
     // Observe lifecycle changes, but retain a polling fallback for unsupported AX notifications.
@@ -177,10 +178,7 @@ final class SpotlightBridge: ObservableObject {
         guard AXObserverCreate(pid, { _, _, notification, context in
             guard let context else { return }
             let bridge = Unmanaged<SpotlightBridge>.fromOpaque(context).takeUnretainedValue()
-            if notification as String == kAXApplicationHiddenNotification as String {
-                bridge.dismiss()
-            }
-            bridge.requestBurst()
+            bridge.boost()
         }, &newObserver) == .success, let newObserver else { return }
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.02)
@@ -193,26 +191,29 @@ final class SpotlightBridge: ObservableObject {
         observedPID = pid
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(newObserver), .commonModes)
     }
-    private func requestBurst() {
-        burstToken += 1
-        let token = burstToken
-        // Multiple observations are needed because the triggering event precedes window creation.
-        // Dense early probes let the bar follow Spotlight's first frame instead of a later poll.
-        for delay in [0.0, 0.008, 0.016, 0.024, 0.033, 0.045, 0.06, 0.08, 0.10, 0.13, 0.16, 0.20, 0.24, 0.32, 0.45, OpeningGate.window + 0.01] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, token == self.burstToken else { return }
-                self.refresh(urgent: true)
-            }
-        }
+    // One window-list query costs ~0.13 ms. Sample every 8 ms while Spotlight is open or about
+    // to open, otherwise at 10 Hz so an idle menu bar app stays cheap.
+    static let fastInterval: TimeInterval = 1.0 / 120
+    static let idleInterval: TimeInterval = 0.1
+    private func schedule(fast: Bool) {
+        guard timer == nil || fast != fastMode else { return }
+        fastMode = fast
+        timer?.invalidate()
+        let timer = Timer(timeInterval: fast ? Self.fastInterval : Self.idleInterval, repeats: true) { [weak self] _ in self?.refresh() }
+        timer.tolerance = fast ? 0.001 : 0.02
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+    // A trigger (⌘Space, Escape, click, app switch) may start a Spotlight fade: follow it frame by frame.
+    func boost(for duration: TimeInterval = 1.0) {
+        fastUntil = max(fastUntil, ProcessInfo.processInfo.systemUptime + duration)
+        schedule(fast: true)
+        refresh()
     }
 
     func start() {
         refresh()
-        // While visible, closing is noticed within ~30 ms; hidden polling stays throttled in refresh().
-        let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in self?.refresh() }
-        timer.tolerance = 0.005
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        schedule(fast: false)
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didLaunchApplicationNotification] {
             workspaceTokens.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
@@ -221,7 +222,7 @@ final class SpotlightBridge: ObservableObject {
                    let bundleID = app.bundleIdentifier, SpotlightHost(rawValue: bundleID) != nil {
                     self.lastPermissionCheck = .distantPast
                 }
-                self.requestBurst()
+                self.boost(for: 0.5)
             })
         }
     }
@@ -230,7 +231,7 @@ final class SpotlightBridge: ObservableObject {
         _ = AXIsProcessTrustedWithOptions(options)
         lastPermissionCheck = .distantPast
     }
-    func refresh(urgent: Bool = false) {
+    func refresh() {
         if Date().timeIntervalSince(lastPermissionCheck) > 1 {
             lastPermissionCheck = Date()
             let trusted = AXIsProcessTrusted()
@@ -251,6 +252,7 @@ final class SpotlightBridge: ObservableObject {
         }
         guard permitted && listening, let host = spotlightHost else {
             publish(nil)
+            schedule(fast: false)
             if !permitted {
                 setStatus("macOS hat dieser App-Version noch keine Bedienungshilfen-Freigabe erteilt.")
             } else if !listening {
@@ -260,70 +262,35 @@ final class SpotlightBridge: ObservableObject {
             }
             return
         }
-        guard !scanning else { return } // Never accumulate work behind a slow system query.
-        if !urgent && current == nil && Date().timeIntervalSince(lastScan) < 0.18 { return }
-        lastScan = Date()
-        scanning = true
-        let revision = generation
-        let preferredID = current?.id
-        scanner.async { [weak self] in
-            let result = Self.scan(host: host.kind, pid: host.pid, preferredID: preferredID)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.scanning = false
-                guard revision == self.generation, self.permitted && self.listening,
-                      self.spotlightHost?.pid == host.pid else { return }
-                self.publish(result)
-                self.setStatus(result == nil ? "Freigabe aktiv. Warte auf ein sichtbares Spotlight-Fenster." : "Spotlight erkannt · Favoritenleiste aktiv")
-            }
-        }
+        let sample = Self.scan(host: host.kind, pid: host.pid, preferredID: trackedID)
+        trackedID = sample?.id
+        publish(sample)
+        schedule(fast: current != nil || ProcessInfo.processInfo.systemUptime < fastUntil)
+        setStatus(current == nil ? "Freigabe aktiv. Warte auf ein sichtbares Spotlight-Fenster." : "Spotlight erkannt · Favoritenleiste aktiv")
     }
     private func setStatus(_ text: String) {
         if status != text { status = text }
     }
     private func publish(_ window: SpotlightWindow?) {
-        let now = ProcessInfo.processInfo.systemUptime
-        var next = dismissal.filter(window, now: now)
-        if let fading = next, current != nil, fading.isFadingOut {
-            // Start our fade together with Spotlight's instead of after its window is gone.
-            dismissal.dismiss(fading.id, now: now)
-            next = nil
-        }
-        if next == nil, anticipating, opening.isPending(now: now) { return }
-        let wasVisible = current != nil || anticipating
-        anticipating = false
-        opening.clear()
+        let filtered = dismissal.filter(window, now: ProcessInfo.processInfo.systemUptime)
+        let next = follower.update(alpha: filtered?.alpha) == nil ? nil : filtered
+        let wasVisible = current != nil
         current = next
         if next != nil || wasVisible { changed?(next) }
     }
-    private func anticipate() {
-        guard permitted && listening, spotlightHost != nil else { return }
-        anticipating = true
-        opening.expect(now: ProcessInfo.processInfo.systemUptime)
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.anticipating, self.current == nil else { return }
-            self.anticipated?()
-        }
-    }
-    // Called before launching: an old scan cannot bring the overlay back during dismissal.
+    // Called before launching: the bar leaves at once and cannot return during Spotlight's fade.
     func dismiss() {
         dismissal.dismiss(current?.id, now: ProcessInfo.processInfo.systemUptime)
-        generation += 1
         current = nil
-        anticipating = false
-        opening.clear()
+        _ = follower.update(alpha: nil)
         changed?(nil)
     }
-    func visibleWindow() -> SpotlightWindow? {
-        guard permitted && listening, let host = spotlightHost else { return nil }
-        let window = Self.scan(host: host.kind, pid: host.pid, preferredID: current?.id)
-        return dismissal.filter(window, now: ProcessInfo.processInfo.systemUptime)
-    }
+    // Sampled every 8 ms while visible, so this is current without a query inside the event tap.
+    func visibleWindow() -> SpotlightWindow? { current }
     private static func scan(host: SpotlightHost, pid: pid_t, preferredID: CGWindowID?) -> SpotlightWindow? {
-        // WindowServer geometry is sufficient; no blocking cross-process AX calls.
-        let options: CGWindowListOption = preferredID == nil ? [.optionOnScreenOnly, .excludeDesktopElements] : .optionIncludingWindow
-        guard let entries = CGWindowListCopyWindowInfo(options, preferredID ?? kCGNullWindowID) as? [[String: Any]] else { return nil }
-        return host.window(in: entries, pid: pid, preferredID: preferredID)
+        // WindowServer geometry and alpha are sufficient; no blocking cross-process AX calls.
+        guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return host.window(in: entries, pid: pid, preferredID: preferredID, minimumAlpha: 0)
     }
     private func installTap() {
         let mask = [CGEventType.keyDown, .keyUp, .leftMouseDown, .rightMouseDown].reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
@@ -347,18 +314,18 @@ final class SpotlightBridge: ObservableObject {
         }
         if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticTag { return Unmanaged.passUnretained(event) }
         if type == .leftMouseDown || type == .rightMouseDown {
-            if current != nil { requestBurst() }
+            // Clicks outside close Spotlight; clicks in the menu bar may open it.
+            if current != nil || event.location.y < 40 { boost() }
             return Unmanaged.passUnretained(event)
         }
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         if type == .keyDown, code == 49, event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl]) == .maskCommand,
            event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-            // ⌘Space toggles Spotlight: close with it, or open in the same frame as Spotlight.
-            if current != nil || anticipating { dismiss() } else { anticipate() }
-            requestBurst()
+            // ⌘Space toggles Spotlight; its own fade decides when the bar appears or leaves.
+            boost()
         } else if type == .keyDown, current != nil, code == 53 || code == 36 || code == 76 {
-            // Escape can clear the query without closing Spotlight; verify instead of guessing.
-            requestBurst()
+            // Escape can clear the query without closing Spotlight; follow the window, don't guess.
+            boost()
         }
         if type == .keyUp, swallowed.remove(code) != nil { return nil }
         if type == .keyDown, swallowed.contains(code) { return nil }
@@ -681,7 +648,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         bridge.favoriteCount = { [weak self] in self?.favorites.items.count ?? 0 }
         bridge.launch = { [weak self] in self?.launch($0) }
         bridge.changed = { [weak self] in self?.updatePanel($0) }
-        bridge.anticipated = { [weak self] in self?.anticipatePanel() }
         bridge.start()
         finderAddon.start()
         if favorites.items.isEmpty || !bridge.permitted { showSettings() }
@@ -691,121 +657,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func updatePanel(_ window: SpotlightWindow?) {
         guard let window, let primary = NSScreen.screens.first else {
-            hidePanel(animated: true)
+            if panel.isVisible { panel.orderOut(nil) }
+            panel.alphaValue = 1
             sessionScreen = nil
-            screenConfirmed = false
             if !bridge.placementNote.isEmpty { bridge.placementNote = "" }
             return
         }
-        if !screenConfirmed || sessionScreen == nil || !NSScreen.screens.contains(where: { $0 == sessionScreen }) {
+        if sessionScreen == nil || !NSScreen.screens.contains(where: { $0 == sessionScreen }) {
             let spotlightTop = CGPoint(x: window.rect.midX, y: primary.frame.maxY - window.rect.minY - 1)
             sessionScreen = NSScreen.screens.first(where: { $0.frame.contains(spotlightTop) }) ?? primary
-            screenConfirmed = true
         }
         // Lock the screen for this opening. Spotlight's position and results never move the strip.
         guard let screen = sessionScreen else { return }
-        place(on: screen)
-        if !bridge.placementNote.isEmpty { bridge.placementNote = "" }
-        showPanel()
-    }
-    // ⌘Space was pressed: appear with Spotlight on the active display; the scan confirms it.
-    func anticipatePanel() {
-        let mouse = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main else { return }
-        sessionScreen = screen
-        screenConfirmed = false
-        place(on: screen)
-        showPanel()
-    }
-    private func place(on screen: NSScreen) {
         let frame = PanelPlacement.frame(available: screen.visibleFrame, favoriteCount: favorites.items.count)
+        if !bridge.placementNote.isEmpty { bridge.placementNote = "" }
         if abs(panel.frame.minX - frame.minX) > 1 || abs(panel.frame.minY - frame.minY) > 1 || panel.frame.size != frame.size {
             panel.setFrame(frame, display: false, animate: false)
         }
+        // Fade exactly with Spotlight: its window alpha is copied every sample.
+        let alpha = CGFloat(window.alpha)
+        if abs(panel.alphaValue - alpha) > 0.002 { panel.alphaValue = alpha }
+        if !panel.isVisible { panel.orderFrontRegardless() }
     }
-
-    // Spotlight-like motion: a quick scale-and-fade in, a slightly longer fade out.
-    private static let showDuration = 0.12
-    private static let hideDuration = 0.18
-    private static let hiddenScale: CGFloat = 0.96
-    private var hiding = false
-    private var motionToken = 0
-    private var screenConfirmed = false
-
-    private func showPanel() {
-        guard !panel.isVisible || hiding else { return }
-        motionToken += 1
-        let fromAlpha = panel.isVisible ? panel.alphaValue : 0
-        hiding = false
-        if !panel.isVisible {
-            panel.alphaValue = 0
-            panel.orderFrontRegardless()
-        }
-        animateScale(to: 1, duration: Self.showDuration, easing: .easeOut)
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = Self.showDuration * Double(1 - fromAlpha)
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-        }
-    }
-    private func hidePanel(animated: Bool) {
-        guard panel.isVisible else { return }
-        motionToken += 1
-        let token = motionToken
-        guard animated else {
-            hiding = false
-            panel.orderOut(nil)
-            resetMotion()
-            return
-        }
-        guard !hiding else { return }
-        hiding = true
-        animateScale(to: Self.hiddenScale, duration: Self.hideDuration, easing: .easeIn)
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = Self.hideDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            guard let self, token == self.motionToken else { return } // Reopened meanwhile.
-            self.hiding = false
-            self.panel.orderOut(nil)
-            self.resetMotion()
-        })
-    }
-    private func resetMotion() {
-        panel.alphaValue = 1
-        panel.contentView?.layer?.removeAnimation(forKey: "spotlightPlusScale")
-        panel.contentView?.layer?.transform = CATransform3DIdentity
-    }
-    // AppKit layers anchor at the bottom-left; scale around the center like Spotlight.
-    private func animateScale(to scale: CGFloat, duration: TimeInterval, easing: CAMediaTimingFunctionName) {
-        guard let view = panel.contentView else { return }
-        view.wantsLayer = true
-        guard let layer = view.layer else { return }
-        let size = view.bounds.size
-        func centered(_ s: CGFloat) -> CATransform3D {
-            var t = CATransform3DMakeTranslation(size.width / 2, size.height / 2, 0)
-            t = CATransform3DScale(t, s, s, 1)
-            return CATransform3DTranslate(t, -size.width / 2, -size.height / 2, 0)
-        }
-        let start: CATransform3D
-        if let presented = layer.presentation()?.transform, layer.animation(forKey: "spotlightPlusScale") != nil {
-            start = presented
-        } else {
-            start = panel.isVisible && panel.alphaValue > 0.99 ? CATransform3DIdentity : centered(Self.hiddenScale)
-        }
-        let animation = CABasicAnimation(keyPath: "transform")
-        animation.fromValue = start
-        animation.toValue = centered(scale)
-        animation.duration = duration
-        animation.timingFunction = CAMediaTimingFunction(name: easing)
-        animation.fillMode = .forwards
-        animation.isRemovedOnCompletion = false
-        layer.add(animation, forKey: "spotlightPlusScale")
-    }
-
     @objc func showSettings() {
-        hidePanel(animated: false)
+        panel.orderOut(nil)
         if settingsWindow == nil {
             settingsWindow = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 628, height: 618), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             settingsWindow.delegate = self
@@ -837,7 +712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         let spotlight = bridge.visibleWindow()
-        bridge.dismiss() // Fades the bar out together with Spotlight.
+        bridge.dismiss()
         if let spotlight { bridge.send(53, flags: [], to: spotlight.pid) }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
@@ -862,13 +737,13 @@ if CommandLine.arguments.contains("--self-test") {
     check(ShortcutPolicy.index(code: 18, flags: [.maskCommand, .maskAlphaShift], count: 9, visible: true) == 0, "caps lock")
     let desktop = CGRect(x: 0, y: 0, width: 1440, height: 900)
     let collapsed = CGRect(x: 400, y: 570, width: 640, height: 60)
-    func windowInfo(id: CGWindowID, layer: Int, visible: Bool = true) -> [String: Any] {
+    func windowInfo(id: CGWindowID, layer: Int, visible: Bool = true, alpha: Double = 1) -> [String: Any] {
         [
             kCGWindowNumber as String: id,
             kCGWindowOwnerPID as String: pid_t(123),
             kCGWindowLayer as String: layer,
             kCGWindowIsOnscreen as String: visible,
-            kCGWindowAlpha as String: 1.0,
+            kCGWindowAlpha as String: alpha,
             kCGWindowBounds as String: collapsed.dictionaryRepresentation
         ]
     }
@@ -904,12 +779,15 @@ if CommandLine.arguments.contains("--self-test") {
     gate.dismiss(42, now: 30)
     let replacement = SpotlightWindow(id: 43, pid: 123, rect: collapsed)
     check(gate.filter(replacement, now: 30.1) == replacement, "replacement window is visible")
-    var openingGate = OpeningGate()
-    check(!openingGate.isPending(now: 5), "no pending opening before ⌘Space")
-    openingGate.expect(now: 5)
-    check(openingGate.isPending(now: 5.3), "bar stays while Spotlight's window is not listed yet")
-    check(!openingGate.isPending(now: 5 + OpeningGate.window), "bar retracts if Spotlight never opens")
-    check(SpotlightWindow(id: 1, pid: 1, rect: collapsed, alpha: 0.6).isFadingOut && !SpotlightWindow(id: 1, pid: 1, rect: collapsed).isFadingOut, "fade-out follows Spotlight's alpha")
+    var follower = FadeFollower()
+    check(follower.update(alpha: 0.01) == nil, "Spotlight's closed residual alpha keeps the bar hidden")
+    check(follower.update(alpha: 0.346) == 0.346, "bar fades in with Spotlight's first frame")
+    check(follower.update(alpha: 1) == 1 && follower.update(alpha: 0.99) == 0.99, "bar follows Spotlight's opening shimmer")
+    check(follower.update(alpha: 0.42) == 0.42, "bar fades out with Spotlight")
+    check(follower.update(alpha: 0.01) == nil && follower.update(alpha: 0.03) == nil, "bar leaves after the fade and ignores the residual bump")
+    check(follower.update(alpha: nil) == nil && follower.update(alpha: 0.2) == 0.2, "reopening after the window was gone")
+    check(SpotlightHost.classic.window(in: [windowInfo(id: 41, layer: 23, alpha: 0), windowInfo(id: 42, layer: 23)], pid: 123, preferredID: 41, minimumAlpha: 0)?.id == 42, "visible Spotlight window beats a hidden tracked one")
+    check(SpotlightHost.classic.window(in: [windowInfo(id: 41, layer: 23, alpha: 0)], pid: 123, minimumAlpha: 0)?.alpha == 0, "closed Spotlight window stays tracked at alpha 0")
     let styleDefaults = UserDefaults(suiteName: "de.nils.spotlightplus.selftest")!
     styleDefaults.removePersistentDomain(forName: "de.nils.spotlightplus.selftest")
     check(PanelStyle.stored(in: styleDefaults) == .original, "existing users keep the original colors")
@@ -938,7 +816,7 @@ if CommandLine.arguments.contains("--self-test") {
         check(AppArtwork.menuIcon().isTemplate, "menu icon adapts to light and dark menu bars")
         print("2 icon checks passed")
     }
-    print("65 behavior and 5 rendered appearance checks passed")
+    print("69 behavior and 5 rendered appearance checks passed")
 } else {
     let app = NSApplication.shared
     let delegate = AppDelegate()
