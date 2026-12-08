@@ -10,6 +10,8 @@ Native macOS-Menüleisten-App mit einer Favoritenleiste neben Apples Spotlight. 
 4. Über **App hinzufügen** bis zu neun Apps wählen und mit den Pfeilen sortieren.
 5. Spotlight wie gewohnt öffnen. Bei sichtbarem Spotlight startet ⌘1 die erste App, ⌘2 die zweite usw. Die Leiste lässt sich auch anklicken.
 
+**Darstellung:** Unter **Einstellungen → Spotlight → Darstellung der Leiste** lässt sich zwischen **Original** (dunkles Violett, immer dunkel) und **macOS** wählen. Der macOS-Stil nutzt unter macOS 26 Liquid Glass wie Spotlight, sonst das Systemmaterial, und folgt dem Hell- und Dunkelmodus. Die Umstellung wirkt sofort und bleibt nach einem Neustart erhalten; Standard ist Original.
+
 Die Einstellungen sind über das Lupensymbol in der Menüleiste erreichbar. Zum automatischen Start kann die App in macOS unter **Allgemein → Anmeldeobjekte** hinzugefügt werden.
 
 ## Optionales Finder-Add-on
@@ -18,10 +20,16 @@ Unter **Einstellungen → Finder** lässt sich das Add-on unabhängig von der Sp
 
 1. Die neu gebaute App an einen festen Ort verschieben und dort starten. Nicht mehrere Kopien parallel verwenden.
 2. Im Finder-Tab **Finder-Erweiterungen öffnen …** wählen. In macOS **Spotlight Plus Finder** aktivieren (unter macOS 26: Allgemein → Anmeldeobjekte & Erweiterungen; ggf. nach Kategorie → Finder).
-3. **Finder-Add-on aktivieren** einschalten. Spotlight Plus muss laufen; die Finder-Funktionen benötigen keine Bedienungshilfen-Freigabe.
+3. **Finder-Add-on aktivieren** einschalten. Spotlight Plus muss laufen; das direkte Umbenennen benötigt zusätzlich die Bedienungshilfen-Freigabe; Dialog und Ordner-Öffnen funktionieren ohne sie.
 4. Im Finder auf die freie Fläche eines Ordners oder auf einen einzelnen Ordner rechtsklicken.
 
-**Neue Datei …** erscheint ohne Icon. Die Position der Erweiterungseinträge bestimmt macOS; eine Platzierung direkt neben dem systemeigenen „Neuer Ordner“ ist über Finder Sync nicht möglich. Ein kompakter Dialog mit leerem Namensfeld und dem Platzhalter „Untitled.txt“ fragt nach einem Dateinamen mit beliebiger Endung und erstellt eine leere Datei. Bestehende Dateien werden nicht überschrieben. Der Dialog schließt sich danach, ohne ein Finder-Fenster zu öffnen oder die Auswahl zu verändern. Unter **Einstellungen → Finder** zeigt **Zuletzt erstellt anzeigen** auf Wunsch die zuletzt erfolgreich erstellte Datei an. Der Verweis bleibt nur für die laufende App-Sitzung im Arbeitsspeicher. Nach einem App-Neustart ist der Button ausgegraut, bis wieder eine Datei erfolgreich erstellt wurde; abgebrochene oder fehlgeschlagene Erstellungen ersetzen den Verweis nicht.
+**Neue Datei** erscheint ohne Icon. Die Position der Erweiterungseinträge bestimmt macOS; eine Platzierung direkt neben dem systemeigenen „Neuer Ordner“ ist über Finder Sync nicht möglich. Standardmäßig wird eine leere **Neue Datei.txt** im gewählten Ordner erstellt, im Finder ausgewählt und zum direkten Umbenennen markiert. Der gesamte Name einschließlich Endung lässt sich ersetzen. Bei bestehenden Namen wird eine freie Nummer ergänzt; Dateien, Ordner und Symlinks werden nicht überschrieben. Escape beendet das Umbenennen und lässt die bereits erstellte Datei bestehen, wie beim nativen „Neuer Ordner“.
+
+Unter **Einstellungen → Finder → Dateinamen direkt im Finder bearbeiten** lässt sich dieser Modus ausschalten. Dann fragt **Neue Datei …** wie bisher in einem kompakten Dialog nach dem Namen, jetzt mit vollständig leerem Feld ohne Platzhalter. Leere Eingaben (auch reine Leerzeichen) schließen den Dialog ohne Fehlermeldung und ohne Datei. Der Dialogmodus öffnet kein Finder-Fenster und verändert die Auswahl nicht.
+
+Direktes Umbenennen benötigt die Bedienungshilfen-Freigabe von Spotlight Plus; ohne sie wird automatisch der Dialog verwendet. Die App wartet auf die Auswahl der neu erstellten Datei und löst das Umbenennen nur bei passendem Finder-Fokus aus. Bei einem Fokuswechsel oder wenn Finder die Auswahl nicht rechtzeitig bereitstellt, bleibt die Datei bestehen und kann mit Return manuell umbenannt werden. Für einen Ordner, der noch nicht geöffnet ist, kann Finder ein Fenster öffnen.
+
+**Zuletzt erstellt anzeigen** findet die zuletzt erfolgreich erstellte Datei auch nach dem Umbenennen wieder. Der Verweis bleibt nur für die laufende App-Sitzung im Arbeitsspeicher; abgebrochene oder fehlgeschlagene Erstellungen ersetzen ihn nicht.
 
 **Ordner öffnen in** übergibt den Ordner an die gewählte App. Installiertes Ghostty und Visual Studio Code werden beim ersten Start vorgeschlagen. Weitere Apps lassen sich separat von den Spotlight-Favoriten hinzufügen; sie müssen das Öffnen von Ordnern unterstützen. Ghostty erhält den Ordner über sein natives macOS-Verzeichnis-Öffnen, ohne Shell-Befehle oder zusätzliche CLI-Installation.
 

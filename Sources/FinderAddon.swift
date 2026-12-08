@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import FinderSync
+import ApplicationServices
 
 final class FinderAddon: ObservableObject {
     @Published var configuration: FinderConfiguration { didSet { saveAndPublish() } }
@@ -8,6 +9,13 @@ final class FinderAddon: ObservableObject {
     @Published var extensionEnabled = FIFinderSyncController.isExtensionEnabled
     private var timer: Timer?
     private var showingDialog = false
+    private var lastCreatedBookmark: Data?
+    private var inlineRename: FinderInlineRename?
+
+    private func rememberCreatedFile(_ url: URL) {
+        lastCreatedFile = url
+        lastCreatedBookmark = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+    }
 
     init() {
         if let data = UserDefaults.standard.data(forKey: "finderAddon"),
@@ -26,6 +34,12 @@ final class FinderAddon: ObservableObject {
     }
 
     func revealLastCreatedFile() {
+        if let bookmark = lastCreatedBookmark {
+            var stale = false
+            if let resolved = try? URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale) {
+                lastCreatedFile = resolved
+            }
+        }
         guard let url = lastCreatedFile else { return }
         guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
             lastCreatedFile = nil
@@ -50,6 +64,7 @@ final class FinderAddon: ObservableObject {
     }
 
     func stop() {
+        inlineRename?.cancel()
         timer?.invalidate()
         DistributedNotificationCenter.default().removeObserver(self)
         FinderChannel.post(FinderChannel.settings, value: FinderConfiguration())
@@ -92,7 +107,11 @@ final class FinderAddon: ObservableObject {
         }
         switch action.kind {
         case .newFile:
-            createFile(in: directory)
+            if configuration.createInline && AXIsProcessTrusted() {
+                createFileInline(in: directory)
+            } else {
+                createFile(in: directory)
+            }
         case .openFolder:
             guard let path = action.applicationPath, FileManager.default.fileExists(atPath: path) else {
                 showError("Die App wurde verschoben oder gelöscht. Bitte füge sie in den Finder-Einstellungen erneut hinzu.")
@@ -108,6 +127,19 @@ final class FinderAddon: ObservableObject {
         }
     }
 
+    private func createFileInline(in directory: URL) {
+        guard inlineRename == nil else { return }
+        do {
+            let url = try FinderFiles.createUntitled(in: directory)
+            rememberCreatedFile(url)
+            let rename = FinderInlineRename(file: url) { [weak self] in self?.inlineRename = nil }
+            inlineRename = rename
+            rename.start()
+        } catch {
+            showError(error.localizedDescription)
+        }
+    }
+
     private func createFile(in directory: URL) {
         showingDialog = true
         defer { showingDialog = false }
@@ -120,7 +152,7 @@ final class FinderAddon: ObservableObject {
                 return "Bitte einen gültigen Namen ohne / oder : eingeben."
             }
             do {
-                self.lastCreatedFile = try FinderFiles.create(name: name, in: directory)
+                self.rememberCreatedFile(try FinderFiles.create(name: name, in: directory))
                 return nil
             } catch {
                 return error.localizedDescription
@@ -142,6 +174,124 @@ final class FinderAddon: ObservableObject {
     }
 }
 
+// Wait for Finder to finish selecting the new file before entering its native
+// rename editor. Never send Return to an unverified selection or another app.
+private final class FinderInlineRename {
+    private let file: URL
+    private let completion: () -> Void
+    private var timer: Timer?
+    private var attempts = 0
+    private var sentReturn = false
+    private var finderWasActive = false
+
+    init(file: URL, completion: @escaping () -> Void) {
+        self.file = file
+        self.completion = completion
+    }
+
+    func start() {
+        NSWorkspace.shared.activateFileViewerSelecting([file])
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func cancel() {
+        timer?.invalidate()
+        timer = nil
+        completion()
+    }
+
+    private func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success else { return nil }
+        return result
+    }
+
+    private func element(_ parent: AXUIElement, _ attribute: String) -> AXUIElement? {
+        guard let result = value(parent, attribute), CFGetTypeID(result) == AXUIElementGetTypeID() else { return nil }
+        return (result as! AXUIElement)
+    }
+
+    private func descendants(_ root: AXUIElement) -> [AXUIElement] {
+        var nodes = [root]
+        var index = 0
+        while index < nodes.count && nodes.count < 400 {
+            nodes += (value(nodes[index], kAXChildrenAttribute) as? [AXUIElement] ?? []).prefix(400 - nodes.count)
+            index += 1
+        }
+        return nodes
+    }
+
+    private func path(_ element: AXUIElement, _ attribute: String) -> String? {
+        if let url = value(element, attribute) as? URL { return url.standardizedFileURL.path }
+        if let string = value(element, attribute) as? String {
+            if string.hasPrefix("/") { return URL(fileURLWithPath: string).standardizedFileURL.path }
+            if let url = URL(string: string), url.isFileURL { return url.standardizedFileURL.path }
+        }
+        return nil
+    }
+
+    private func tick() {
+        attempts += 1
+        guard attempts <= 30, AXIsProcessTrusted() else { cancel(); return }
+        guard let finder = NSWorkspace.shared.frontmostApplication, finder.bundleIdentifier == "com.apple.finder" else {
+            if finderWasActive { cancel() }
+            return
+        }
+        finderWasActive = true
+        let application = AXUIElementCreateApplication(finder.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.05)
+        guard let focus = element(application, kAXFocusedUIElementAttribute) else { return }
+        let role = value(focus, kAXRoleAttribute) as? String
+        if sentReturn {
+            // Finder normally selects the basename. Include the extension so any
+            // filename/type can be entered immediately, just like the dialog.
+            if role == kAXTextFieldRole, value(focus, kAXValueAttribute) as? String == file.lastPathComponent {
+                var range = CFRange(location: 0, length: file.lastPathComponent.utf16.count)
+                if let selection = AXValueCreate(.cfRange, &range) {
+                    AXUIElementSetAttributeValue(focus, kAXSelectedTextRangeAttribute as CFString, selection)
+                }
+                cancel()
+            }
+            return
+        }
+        guard role != kAXTextFieldRole && role != kAXTextAreaRole,
+              let window = element(application, kAXFocusedWindowAttribute) else { return }
+        let focusNodes = descendants(focus)
+        let selections = focusNodes.compactMap { value($0, kAXSelectedChildrenAttribute) as? [AXUIElement] }
+        // Finder's icon view exposes AXSelected on the individual images rather
+        // than AXSelectedChildren on the collection on some macOS versions.
+        let selected = selections.first(where: { !$0.isEmpty }) ?? focusNodes.filter {
+            value($0, kAXSelectedAttribute) as? Bool == true
+        }
+        guard selected.count == 1 else { return }
+        let selectedNodes = descendants(selected[0])
+        let exactURL = selectedNodes.contains {
+            path($0, kAXURLAttribute) == file.standardizedFileURL.path ||
+            path($0, kAXFilenameAttribute) == file.standardizedFileURL.path
+        }
+        let names = [file.lastPathComponent, FileManager.default.displayName(atPath: file.path)]
+        let nameMatches = selectedNodes.contains { node in
+            [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].contains {
+                guard let name = value(node, $0) as? String else { return false }
+                return names.contains(name)
+            }
+        }
+        let folderMatches = path(window, kAXDocumentAttribute) == file.deletingLastPathComponent().standardizedFileURL.path
+        let pathMatches = folderMatches || descendants(window).contains { path($0, kAXURLAttribute) == file.standardizedFileURL.path }
+        guard exactURL || (nameMatches && pathMatches) else { return }
+        let source = CGEventSource(stateID: .privateState)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) else { cancel(); return }
+        down.flags = []
+        up.flags = []
+        down.postToPid(finder.processIdentifier)
+        up.postToPid(finder.processIdentifier)
+        sentReturn = true
+    }
+}
+
 // A small filename prompt instead of NSAlert's large icon and explanatory layout.
 final class NewFileDialog: NSObject, NSWindowDelegate {
     private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 136),
@@ -158,7 +308,6 @@ final class NewFileDialog: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
-        field.placeholderString = "Untitled.txt"
         field.setAccessibilityLabel("Dateiname mit Endung")
         errorLabel.font = .systemFont(ofSize: 11)
         errorLabel.textColor = .systemRed
@@ -208,6 +357,10 @@ final class NewFileDialog: NSObject, NSWindowDelegate {
     }
 
     @objc private func create() {
+        guard !field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            cancel()
+            return
+        }
         if let error = submit(field.stringValue) {
             errorLabel.stringValue = error
             errorLabel.toolTip = error
@@ -228,6 +381,7 @@ final class NewFileDialog: NSObject, NSWindowDelegate {
 struct FinderAddonView: View {
     @ObservedObject var addon: FinderAddon
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Finder-Add-on").font(.title2.bold())
@@ -255,6 +409,10 @@ struct FinderAddonView: View {
                         .disabled(addon.lastCreatedFile == nil)
                         .help(addon.lastCreatedFile?.path ?? "Erstelle zuerst eine Datei über das Finder-Kontextmenü.")
                 }
+                Toggle("Dateinamen direkt im Finder bearbeiten", isOn: $addon.configuration.createInline)
+                    .disabled(!addon.configuration.newFile)
+                Text("Aus: Name im Dialog eingeben. Direktes Umbenennen benötigt die Bedienungshilfen-Freigabe; ohne sie öffnet sich der Dialog.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Divider()
                 Toggle("Ordner öffnen in", isOn: $addon.configuration.openFolder)
                 HStack {
@@ -284,5 +442,6 @@ struct FinderAddonView: View {
             }.disabled(!addon.configuration.enabled)
             Spacer(minLength: 0)
         }.padding(24)
+        }
     }
 }

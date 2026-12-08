@@ -44,7 +44,7 @@ final class SpotlightFinderSync: FIFinderSync {
         actions.removeAll()
         let menu = NSMenu(title: "Spotlight Plus")
         if configuration.newFile {
-            add("Neue Datei …", to: menu, action: FinderAction(kind: .newFile, directory: directory.path))
+            add(configuration.createInline ? "Neue Datei" : "Neue Datei …", to: menu, action: FinderAction(kind: .newFile, directory: directory.path))
         }
         if configuration.openFolder && !configuration.applications.isEmpty {
             let parent = NSMenuItem(title: "Ordner öffnen in", action: #selector(openFolderMenu(_:)), keyEquivalent: "")
@@ -52,7 +52,7 @@ final class SpotlightFinderSync: FIFinderSync {
             parent.isEnabled = true
             let submenu = NSMenu(title: parent.title)
             for application in configuration.applications {
-                add(application.name, to: submenu, action: FinderAction(kind: .openFolder, directory: directory.path, applicationPath: application.path))
+                add(application.name, to: submenu, action: FinderAction(kind: .openFolder, directory: directory.path, applicationPath: application.path), image: menuIcon(for: application.path))
             }
             parent.submenu = submenu
             menu.addItem(parent)
@@ -60,8 +60,38 @@ final class SpotlightFinderSync: FIFinderSync {
         return menu
     }
 
-    private func add(_ title: String, to menu: NSMenu, action: FinderAction) {
+    private func menuIcon(for path: String) -> NSImage? {
+        let source = NSWorkspace.shared.icon(forFile: path)
+        // Resolve the full-size system artwork first: some apps supply different,
+        // older artwork for small sizes. Then downsample for the Retina menu.
+        // Concrete pixels also survive Finder's cross-process menu copying.
+        guard let artwork = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 256,
+                                             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                             isPlanar: false, colorSpaceName: .deviceRGB,
+                                             bytesPerRow: 0, bitsPerPixel: 0),
+              let artworkContext = NSGraphicsContext(bitmapImageRep: artwork),
+              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32,
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                            isPlanar: false, colorSpaceName: .deviceRGB,
+                                            bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = artworkContext
+        source.draw(in: NSRect(x: 0, y: 0, width: 256, height: 256), from: .zero,
+                    operation: .copy, fraction: 1)
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
+        artwork.draw(in: NSRect(x: 0, y: 0, width: 32, height: 32))
+        NSGraphicsContext.restoreGraphicsState()
+        bitmap.size = NSSize(width: 16, height: 16)
+        let image = NSImage(size: bitmap.size)
+        image.addRepresentation(bitmap)
+        return image
+    }
+
+    private func add(_ title: String, to menu: NSMenu, action: FinderAction, image: NSImage? = nil) {
         let item = NSMenuItem(title: title, action: #selector(performAction(_:)), keyEquivalent: "")
+        item.image = image
         item.target = self
         // Capture the clicked directory, not a later Finder selection.
         // Finder copies menu items across processes and preserves tags, not representedObject.

@@ -32,6 +32,12 @@ struct FinderConfiguration: Codable, Equatable {
     var newFile = true
     var openFolder = true
     var applications: [FinderApplication] = []
+    // Optional on disk/wire so settings from older releases still decode intact.
+    private var inlineCreation: Bool? = nil
+    var createInline: Bool {
+        get { inlineCreation ?? true }
+        set { inlineCreation = newValue }
+    }
     var hasActions: Bool { enabled && (newFile || (openFolder && !applications.isEmpty)) }
     func allows(_ action: FinderAction) -> Bool {
         guard enabled else { return false }
@@ -50,6 +56,18 @@ struct FinderAction: Codable {
 }
 
 enum FinderFiles {
+    static func createUntitled(in directory: URL) throws -> URL {
+        for number in 1...10000 {
+            let name = number == 1 ? "Neue Datei.txt" : "Neue Datei \(number).txt"
+            do {
+                return try create(name: name, in: directory)
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
+                continue
+            }
+        }
+        throw CocoaError(.fileWriteFileExists)
+    }
+
     static func validateName(_ name: String) -> Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name != "." && name != ".." &&
         !name.contains("/") && !name.contains(":") && !name.contains("\0") && name.utf8.count <= 255

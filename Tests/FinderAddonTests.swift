@@ -31,6 +31,24 @@ struct FinderAddonTests {
         check(FinderFiles.directory(directory.path) != nil, "Accept existing directory")
         check(FinderFiles.directory(file.path) == nil, "Reject files as action targets")
         check(FinderFiles.directory("relative") == nil, "Reject relative targets")
+        let first = try FinderFiles.createUntitled(in: directory)
+        check(first.lastPathComponent == "Neue Datei.txt", "Default inline filename")
+        try Data("keep".utf8).write(to: first)
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("Neue Datei 2.txt"), withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("Neue Datei 3.txt"), withDestinationURL: directory.appendingPathComponent("missing"))
+        let next = try FinderFiles.createUntitled(in: directory)
+        check(next.lastPathComponent == "Neue Datei 4.txt", "Skip files, directories and dangling symlinks")
+        let preserved = try String(contentsOf: first, encoding: .utf8)
+        check(preserved == "keep", "Inline creation preserves existing contents")
+        let bookmark = try next.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        let renamed = directory.appendingPathComponent("Renamed.md")
+        try FileManager.default.moveItem(at: next, to: renamed)
+        var stale = false
+        let resolved = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
+        check(resolved.resolvingSymlinksInPath() == renamed.resolvingSymlinksInPath(), "Last-created bookmark follows Finder rename")
+        let legacy = "{\"enabled\":true,\"newFile\":true,\"openFolder\":true,\"applications\":[{\"path\":\"/Applications/Test.app\",\"name\":\"Test\"}]}"
+        let migrated = FinderChannel.decode(FinderConfiguration.self, from: legacy)!
+        check(migrated.enabled && migrated.createInline && migrated.applications.count == 1, "Old settings survive with inline mode enabled")
         var config = FinderConfiguration()
         let create = FinderAction(kind: .newFile, directory: directory.path)
         let open = FinderAction(kind: .openFolder, directory: directory.path, applicationPath: "/Applications/Ghostty.app")
@@ -48,6 +66,8 @@ struct FinderAddonTests {
         config.enabled = false
         check(!config.allows(create) && !config.allows(open), "Master switch overrides actions")
         check(FinderChannel.decode(FinderConfiguration.self, from: FinderChannel.encode(config)) == config, "Settings round trip")
+        config.createInline = false
+        check(FinderChannel.decode(FinderConfiguration.self, from: FinderChannel.encode(config))?.createInline == false, "Dialog preference survives restart and IPC")
         let decoded = FinderChannel.decode(FinderAction.self, from: FinderChannel.encode(FinderAction(kind: .newFile, directory: file.path)))
         check(decoded?.directory == file.path, "IPC preserves special paths")
         check(FinderChannel.decode(FinderAction.self, from: "{}") == nil, "Malformed requests rejected")
